@@ -1365,6 +1365,9 @@ void dlio::OdomNode::updateState() {
   if (!this->state_history.empty() && std::abs(this->state_history.front().first - this->scan_stamp) < 0.02) {
     hat = this->state_history.front().second;
     t_hat = this->state_history.front().first;
+  } else if (this->state_history.size() > 100) { // not at start-up: the lag is back, say so
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                         "No stored state at the scan time %.3f: the observer uses the current state", this->scan_stamp);
   }
 
   Eigen::Quaternionf qe, qhat, qcorr;
