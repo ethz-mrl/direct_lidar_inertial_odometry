@@ -300,6 +300,8 @@ private:
   };
   Pose lidarPose;
   Pose imuPose;
+  // (stamp, pose) of the propagated state per IMU sample, guarded by geo.mtx
+  boost::circular_buffer<std::pair<double, Pose>, Eigen::aligned_allocator<std::pair<double, Pose>>> state_history;
 
   // Metrics
   struct Metrics {

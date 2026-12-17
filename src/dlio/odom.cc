@@ -86,6 +86,7 @@ dlio::OdomNode::OdomNode() : Node("dlio_odom_node") {
   this->imu_meas.lin_accel[2] = 0.;
 
   this->imu_buffer.set_capacity(this->imu_buffer_size_);
+  this->state_history.set_capacity(1000);
   this->first_imu_stamp = 0.;
   this->prev_imu_stamp = 0.;
 
@@ -1340,6 +1341,8 @@ void dlio::OdomNode::propagateState() {
   this->state.v.ang.b = this->imu_meas.ang_vel;
   this->state.v.ang.w = this->state.q.toRotationMatrix() * this->state.v.ang.b;
 
+  this->state_history.push_back({this->imu_meas.stamp, {this->state.p, this->state.q}});
+
 }
 
 void dlio::OdomNode::updateState() {
@@ -1351,8 +1354,21 @@ void dlio::OdomNode::updateState() {
   Eigen::Quaternionf qin = this->lidarPose.q;
   double dt = this->scan_stamp - this->prev_scan_stamp;
 
+  // The lidar pose is for scan_stamp and arrives ~0.13 s late: compare it with the state at scan_stamp
+  // (NAE-133). Fall back to the current state if the history does not reach back that far.
+  while (this->state_history.size() > 1 && this->state_history[1].first <= this->scan_stamp) {
+    this->state_history.pop_front();
+  }
+  Pose hat = {this->state.p, this->state.q};
+  double t_now = this->state_history.empty() ? 0. : this->state_history.back().first; // stamp of this->state
+  double t_hat = t_now;
+  if (!this->state_history.empty() && std::abs(this->state_history.front().first - this->scan_stamp) < 0.02) {
+    hat = this->state_history.front().second;
+    t_hat = this->state_history.front().first;
+  }
+
   Eigen::Quaternionf qe, qhat, qcorr;
-  qhat = this->state.q;
+  qhat = hat.q;
 
   // Constuct error quaternion
   qe = qhat.conjugate()*qin;
@@ -1365,9 +1381,9 @@ void dlio::OdomNode::updateState() {
   // Construct quaternion correction
   qcorr.w() = 1 - abs(qe.w());
   qcorr.vec() = sgn*qe.vec();
-  qcorr = qhat * qcorr;
+  qcorr = qhat * qcorr * qhat.conjugate(); // world frame, so it applies to the attitude at any later time
 
-  Eigen::Vector3f err = pin - this->state.p;
+  Eigen::Vector3f err = pin - hat.p;
   Eigen::Vector3f err_body;
 
   err_body = qhat.conjugate()._transformVector(err);
@@ -1385,15 +1401,20 @@ void dlio::OdomNode::updateState() {
   this->state.b.gyro[2] -= dt * this->geo_Kgb_ * qe.w() * qe.z();
   this->state.b.gyro = this->state.b.gyro.array().min(gbias_max).max(-gbias_max);
 
-  // Update state
-  this->state.p += dt * this->geo_Kp_ * err;
+  // Update state as if corrected at t_hat and propagated to now (velocity correction moves p by dv * (t - t_hat)),
+  // and the history the same way, so that the next scan does not see this correction as an error again
+  this->state.p += dt * (this->geo_Kp_ + this->geo_Kv_ * (t_now - t_hat)) * err;
   this->state.v.lin.w += dt * this->geo_Kv_ * err;
 
-  this->state.q.w() += dt * this->geo_Kq_ * qcorr.w();
-  this->state.q.x() += dt * this->geo_Kq_ * qcorr.x();
-  this->state.q.y() += dt * this->geo_Kq_ * qcorr.y();
-  this->state.q.z() += dt * this->geo_Kq_ * qcorr.z();
+  this->state.q.coeffs() += dt * this->geo_Kq_ * (qcorr * this->state.q).coeffs();
   this->state.q.normalize();
+
+  for (auto& h : this->state_history) {
+    h.second.p += dt * (this->geo_Kp_ + this->geo_Kv_ * std::max(0., h.first - t_hat)) * err;
+    h.second.q.coeffs() += dt * this->geo_Kq_ * (qcorr * h.second.q).coeffs();
+    h.second.q.normalize();
+  }
+
   this->state.v.lin.b = this->state.q.toRotationMatrix().inverse() * this->state.v.lin.w;
 
   // store previous pose, orientation, and velocity
