@@ -62,9 +62,9 @@ private:
 
   void publishPose();
 
-  void publishToROS(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud,
-                    const builtin_interfaces::msg::Time stamp, const State state);
-  void publishCloud(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud);
+  void publishToROS(const builtin_interfaces::msg::Time stamp, const State state);
+  void publishCloud(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud,
+                    const rclcpp::Time scan_stamp);
   void publishKeyframe(std::pair<std::pair<Eigen::Vector3f, Eigen::Quaternionf>,
                        pcl::PointCloud<PointType>::ConstPtr> kf, rclcpp::Time timestamp);
 
@@ -151,7 +151,9 @@ private:
 
   // Threads
   std::thread publish_thread;
+  std::atomic<bool> publish_busy{false}; // one publish thread at a time; a scan that finds it busy is not published
   std::thread publish_keyframe_thread;
+  std::mutex kf_pose_mtx; // the keyframe threads all append to kf_pose_ros
   std::thread debug_thread;
 
   // Trajectory

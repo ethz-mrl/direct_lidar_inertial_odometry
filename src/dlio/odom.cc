@@ -202,7 +202,9 @@ dlio::OdomNode::OdomNode() : Node("dlio_odom_node") {
   );
 }
 
-dlio::OdomNode::~OdomNode() {}
+dlio::OdomNode::~OdomNode() {
+  while (this->publish_busy) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); } // it uses this
+}
 
 void dlio::OdomNode::getParams() {
 
@@ -439,9 +441,7 @@ void dlio::OdomNode::publishPose() {
 
 }
 
-void dlio::OdomNode::publishToROS(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud,
-                                  const builtin_interfaces::msg::Time stamp, const State state ) {
-  this->publishCloud(published_cloud, T_cloud);
+void dlio::OdomNode::publishToROS(const builtin_interfaces::msg::Time stamp, const State state) {
 
   // nav_msgs::msg::Path
   this->path_ros.header.stamp = stamp;
@@ -466,7 +466,8 @@ void dlio::OdomNode::publishToROS(pcl::PointCloud<PointType>::ConstPtr published
 
 }
 
-void dlio::OdomNode::publishCloud(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud) {
+void dlio::OdomNode::publishCloud(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud,
+                                  const rclcpp::Time scan_stamp) {
 
   if (this->wait_until_move_) {
     if (this->length_traversed < 0.1) { return; }
@@ -479,13 +480,15 @@ void dlio::OdomNode::publishCloud(pcl::PointCloud<PointType>::ConstPtr published
   // published deskewed cloud
   sensor_msgs::msg::PointCloud2 deskewed_ros;
   pcl::toROSMsg(*deskewed_scan_t_, deskewed_ros);
-  deskewed_ros.header.stamp = this->scan_header_stamp;
+  deskewed_ros.header.stamp = scan_stamp;
   deskewed_ros.header.frame_id = this->odom_frame;
   this->deskewed_pub->publish(deskewed_ros);
 
 }
 
 void dlio::OdomNode::publishKeyframe(std::pair<std::pair<Eigen::Vector3f, Eigen::Quaternionf>, pcl::PointCloud<PointType>::ConstPtr> kf, rclcpp::Time timestamp) {
+
+  std::lock_guard<std::mutex> lock(this->kf_pose_mtx); // NAE-156: unlocked appends from two threads double-freed
 
   // Push back
   geometry_msgs::msg::Pose p;
@@ -871,12 +874,25 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::msg::PointCloud2::Sha
   } else {
     published_cloud = this->deskewed_scan;
   }
-  this->publishToROS(published_cloud, this->T_corr, this->imu_stamp, this->state);
-  // this->publish_thread = std::thread( &dlio::OdomNode::publishToROS, this, published_cloud, this->T_corr, this->imu_stamp, this->state);
-  // this->publish_thread.detach();
+  // Publish off the scan thread (NAE-156): DDS can block the write of the ~800 kB cloud while a remote reader acks.
+  // The thread gets copies (the cloud is const and owned by its shared_ptr), so the next scan cannot change its data.
+  // A scan that finds the thread busy publishes no cloud; the path (small) stays here and gets every scan.
+  if (!this->publish_busy.exchange(true)) {
+    this->publish_thread = std::thread( [this, published_cloud, T_corr = this->T_corr,
+                                         scan_stamp = this->scan_header_stamp] {
+      this->publishCloud(published_cloud, T_corr, scan_stamp);
+      this->publish_busy = false;
+    });
+    this->publish_thread.detach();
+  }
+  this->publishToROS(this->imu_stamp, this->state);
 
   // Update some statistics
   this->comp_times.push_back(this->now().seconds() - then);
+  if (this->comp_times.back() > 0.1) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                         "Scan callback took %.0f ms (> 100 ms, the scan period)", this->comp_times.back() * 1e3);
+  }
   this->gicp_hasConverged = this->gicp.hasConverged();
 
   // Debug statements and publish custom DLIO message
